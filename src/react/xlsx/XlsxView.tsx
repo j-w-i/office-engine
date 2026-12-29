@@ -55,7 +55,7 @@ import { indentOf, tiltsOut, widenedColumn } from '../../core/xlsx/fit'
 import { facingBorder, lineOf, parseBorder, type Side } from '../../core/xlsx/borders'
 import { filteredRow, inRuns } from '../../core/xlsx/filtered'
 import { acrossEnd, cellAlign, centersAcross, crossedColumns, fills, fillTimes, firstFrom, mayRunOver, mergedSpans, readsRtl, spreadPitch, textRoom, textStart } from '../../core/xlsx/textrun'
-import { addArea, addsRange, areasOf, heldAfter, inPlace, linesOf, ofAreas, onColumns, peerRanges, takeOut, withoutDeleted, type Area, type Selection } from './selection'
+import { addArea, addsRange, areasOf, heldAfter, inPlace, linesOf, ofAreas, onColumns, peerRanges, takeOut, withoutDeleted, type Area, type CellsHeld, type Selection } from './selection'
 import { borderLines, paneSide, rowIndex, samePanes, useAriaSelected, type Line, type Pane } from './layers'
 import { nextCell } from './walk'
 import { isUnlocked, nextUnlocked } from './unlocked'
@@ -67,7 +67,7 @@ import { fontOf, forgetHeights, rotatedHeight, textWidth, wrapHeight, wrapHeight
 import { sheetPaper, sheetPrintable } from './print'
 import { FormatCellsDialog } from './FormatCellsDialog'
 import { rotated, tilted } from './turned'
-import { useCommentsCtl, useCommentsState, type CommentsCtl, type PlacedThread } from '../comments/Comments'
+import { useCommentsCtl, useCommentsState, type CommentsCtl, type PendingComment, type PlacedThread } from '../comments/Comments'
 import { commentKeys } from '../comments/CommentsPanel'
 import type { CommentThread } from '../../core/comments'
 import { cssColor, cssPaint } from '../../core/color'
@@ -670,6 +670,8 @@ class XlsxStore {
     const from = this.clip?.from
     const { relocated, renamed, sheets, remote, undone } = res
     for (const watch of this.watching) watch(res)
+    // (`rebased`: an edit made again around a collaborator's, which moves nothing anew)
+    if (!res.rebased) for (const h of this.holding.keys()) this.moved(h, h.cells && heldAfter(h.cells, res, meta.sheets[this.indexOf(h.sheet)]?.path))
     if (remote) for (const w of this.waitingPastes) if (w.theirs(res)) w.stale = true
     if (from?.cells && !res.rebased && noteChange(from.later, { res: { relocated, renamed, sheets, remote, undone }, sheets: meta.sheets })) from.version++
     if (from?.pending && !res.rebased) {
@@ -690,6 +692,7 @@ class XlsxStore {
       for (const p of this.colored) if (!paths.has(p)) this.colored.delete(p)
       for (const p of this.tabColors.keys()) if (!paths.has(p)) this.tabColors.delete(p)
       this.relist(res.sheets)
+      for (const h of this.holding.keys()) if (this.indexOf(h.sheet) < 0) this.moved(h)
       this.emit()
       return
     }
@@ -802,6 +805,23 @@ class XlsxStore {
   ofPaste = new WeakSet<XlsxEditResult>()
   /** told of every result: where the cells of a copy are that waits to be read */
   watching = new Set<(res: XlsxEditResult) => void>()
+  /** the cells something is asked for, and who is told when none is left */
+  private holding = new Map<CellsHeld, (() => void) | undefined>()
+  /** keeps `h` where its cells are, whoever moves them, until `letGo`; `gone`: none of them is left (or it is not known where) */
+  hold(h: CellsHeld, gone?: () => void): CellsHeld {
+    this.holding.set(h, gone)
+    return h
+  }
+  letGo(h: CellsHeld) {
+    this.holding.delete(h)
+  }
+  private moved(h: CellsHeld, cells?: Range[]) {
+    h.cells = cells
+    if (cells) return
+    const gone = this.holding.get(h)
+    this.holding.delete(h)
+    gone?.()
+  }
   /** how many edits of cells or sheets have been sent */
   sent = 0
   /** whether the view edits now (set by the workbook as it renders) */
@@ -1203,6 +1223,13 @@ export function XlsxView({ client, onStatus, initialSheet }: XlsxViewProps) {
       const i = a && 'sheet' in a ? meta.sheets.findIndex((s) => s.path === a.sheet) : -1
       return i >= 0 ? { i, a: a as { sheet: string; r: number; c: number } } : null
     }
+    /** the cell of a comment being written, where it is now; null: it is gone, or its sheet is */
+    const placeOf = (h: CellsHeld): PendingComment | null => {
+      const sh = meta.sheets[store.indexOf(h.sheet)]
+      const [g] = h.cells ?? []
+      return sh && g ? { quote: `${sh.name}!${colName(g.c0)}${g.r0 + 1}`, at: { sheet: sh.path, r: g.r0, c: g.c0 }, range: h } : null
+    }
+    let kept = new Set<CellsHeld>()
     cm.setHost({
       kind: 'xlsx',
       hint: () => cm.t.xlsx.commentHint,
@@ -1216,16 +1243,15 @@ export function XlsxView({ client, onStatus, initialSheet }: XlsxViewProps) {
           const x = sheetOf(t)
           return x?.i === i && x.a.r === sel.ar && x.a.c === sel.ac
         })
-        // (a new sheet may be given the file name of a deleted one: the sheet is told by its id)
-        return { quote: `${sh.name}!${colName(sel.ac)}${sel.ar + 1}`, at: { sheet: sh.path, r: sel.ar, c: sel.ac }, range: store.idOf(i), existing: had?.root.id }
+        return { ...placeOf({ sheet: store.idOf(i), cells: [{ r0: sel.ar, c0: sel.ac, r1: sel.ar, c1: sel.ac }] })!, existing: had?.root.id }
       },
-      locate: (drafts) => drafts.map((p) => {
-        const i = store.indexOf(p.range as string)
-        const sh = meta.sheets[i]
-        const a = p.at
-        if (!sh || !a || !('sheet' in a)) return null
-        return { quote: `${sh.name}!${colName(a.c)}${a.r + 1}`, at: { sheet: sh.path, r: a.r, c: a.c }, range: p.range }
-      }),
+      keep: (drafts) => {
+        const now = new Set(drafts.map((d) => d.range as CellsHeld))
+        for (const h of kept) if (!now.has(h)) store.letGo(h)
+        for (const h of now) store.hold(h)
+        kept = now
+      },
+      locate: (drafts) => drafts.map((d) => placeOf(d.range as CellsHeld)),
       placed: (threads) => {
         const out: (PlacedThread & { k: number[] })[] = []
         for (const t of threads) {
@@ -1254,6 +1280,7 @@ export function XlsxView({ client, onStatus, initialSheet }: XlsxViewProps) {
     return () => {
       off()
       cm.setHost(null)
+      for (const h of kept) store.letGo(h)
     }
   }, [cm, store, meta])
 
@@ -1962,15 +1989,26 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
   /** the Data validation dialog: the cells it is for, the validation their first cell has */
   /** a list to be sorted whose first row may be its header or not: asked */
   const [headAsk, setHeadAsk] = useState<{ row: number; says: string[]; desc: boolean } | null>(null)
-  const [ruleFor, setRuleFor] = useState<{ range: Range; ranges: Range[]; had?: CellValidation } | null>(null)
+  const [ruleFor, setRuleFor] = useState<{ held: CellsHeld; had?: CellValidation } | null>(null)
   /** the address of the selected cells' link is asked for */
   const [linkAsk, setLinkAsk] = useState<PromptSpec | null>(null)
-  /**
-   * The cells a link is asked for, and those the menu was opened on: where they are now, whatever others do in the
-   * sheet meanwhile. Undefined once they are gone.
-   */
-  const linkHeld = useRef<{ dialog?: { cells?: Range[] }; menu?: { cells?: Range[] } }>({})
-  const linkGone = str.edit.linkGone
+  /** the cells a dialog, a menu or a card of this grid is open for: they stay where they are, whatever is done in the sheet meanwhile */
+  const holds = useRef(new Set<CellsHeld>())
+  const holdCells = (cells: Range[], gone?: () => void): CellsHeld => {
+    const held = store.hold({ sheet: sid, cells }, gone)
+    holds.current.add(held)
+    return held
+  }
+  const letGo = (held: CellsHeld | undefined) => {
+    if (!held) return
+    store.letGo(held)
+    holds.current.delete(held)
+  }
+  useEffect(() => () => {
+    for (const h of holds.current) store.letGo(h)
+  }, [store])
+  /** those a link is asked for, and those the menu was opened on */
+  const linkHeld = useRef<{ dialog?: CellsHeld; menu?: CellsHeld }>({})
   const afterDrag = useRef<(() => void) | null>(null)
   /** the fill handle being dragged: the cells it started from, and the cell it is over */
   const fillRef = useRef<{ src: Range; to?: { r: number; c: number } } | null>(null)
@@ -2012,7 +2050,8 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
   // (kept by the workbook, shown by whichever grid is there)
   const setToast = (text: string | null) => store.say(text)
   /** the filter column whose list is open, and its values once they are read */
-  const [filterAt, setFilterAt] = useState<{ col: number; data?: FilterValues } | null>(null)
+  const [filterAt, setFilterAt] = useState<{ held: CellsHeld; opened: number; data?: FilterValues } | null>(null)
+  const filterCol = filterAt?.held.cells?.[0].c0
   /** the column whose filter button was pressed while its card was open */
   const closing = useRef(-1)
   // A collaborator inserted or deleted rows / columns, or sorted rows: the selection and the cell being typed in stay
@@ -2051,20 +2090,6 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
           } else if (to[0] !== e.r || to[1] !== e.c) setEdit({ ...e, r: to[0], c: to[1] })
         }
         if (res.sheet !== place()) return
-        if (m) {
-          // (the cells a dialog was opened for go with their rows and columns; all of them gone, it is closed)
-          setFormatting((f) => {
-            if (!f || f.sheet !== store.idOf(res.sheet)) return f
-            const [a, b, most] = m.axis === 'row' ? (['r0', 'r1', MAX_ROWS - 1] as const) : (['c0', 'c1', 16383] as const)
-            const ranges = f.ranges.flatMap((range) => {
-              if (range[a] === 0 && range[b] >= most) return [range]
-              const first = shift(range[a]) ?? m.at
-              const last = shift(range[b]) ?? m.at - 1
-              return last < first ? [] : [{ ...range, [a]: Math.min(first, most), [b]: Math.min(last, most) }]
-            })
-            return ranges.length ? { ...f, ranges } : undefined
-          })
-        }
         // (the row the view keeps on top goes with its cells: the rows above it are not all as high as each other)
         if (m?.axis === 'row') {
           if (anchor.current) anchor.current = { ...anchor.current, r: shift(anchor.current.r) ?? m.at }
@@ -2100,22 +2125,6 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
     store.watching.add(drop)
     return () => void store.watching.delete(drop)
   }, [store, meta, sheet])
-  useEffect(() => {
-    const watch = (res: XlsxEditResult) => {
-      // (`rebased`: an edit made again around a collaborator's, which moves nothing anew)
-      if (res.rebased) return
-      const { dialog, menu } = linkHeld.current
-      for (const held of [dialog, menu]) if (held?.cells) held.cells = heldAfter(held.cells, res, meta.sheets[sheet]?.path)
-      if (!dialog || dialog.cells) return
-      linkHeld.current.dialog = undefined
-      setLinkAsk(null)
-      setToast(linkGone)
-    }
-    store.watching.add(watch)
-    return () => void store.watching.delete(watch)
-  }, [store, meta, sheet, linkGone]) // eslint-disable-line react-hooks/exhaustive-deps
-  // (the sheet was deleted with the dialog open, or the file is only read from now on)
-  useEffect(() => () => void (linkHeld.current.dialog && store.indexOf(sid) < 0 && setToast(linkGone)), []) // eslint-disable-line react-hooks/exhaustive-deps
   const cm = useCommentsCtl()
   // (a comment written here is the last thing done, and none that is done again)
   useEffect(() => cm?.onOwnWrite(() => store.lastCommand.forget()), [cm, store])
@@ -3082,11 +3091,11 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
             tabIndex={-1}
             data-filter-col={c}
             lang={langOf(str)}
-            className={'de-filter-btn' + (on ? ' on' : '') + (filterAt?.col === c ? ' open' : '')}
+            className={'de-filter-btn' + (on ? ' on' : '') + (filterCol === c ? ' open' : '')}
             title={(on ? str.xlsx.filterColumnOn : str.xlsx.filterColumn)(colName(c))}
             aria-label={(on ? str.xlsx.filterColumnOn : str.xlsx.filterColumn)(colName(c))}
             aria-haspopup="dialog"
-            aria-expanded={filterAt?.col === c}
+            aria-expanded={filterCol === c}
             // (a view that cannot edit shows which columns are filtered: the filter is not its to set)
             disabled={!editable}
             style={{ [start]: colAxis.pos(c + 1) - ox - sz - 2, top: rowAxis.pos(fr0 + 1) - oy - sz - 2, width: sz, height: sz }}
@@ -3095,13 +3104,13 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
               e.stopPropagation()
               e.preventDefault()
               // (the card of this column closes on this press, as on any outside it: the click after is not to open it again)
-              closing.current = filterAt?.col === c ? c : -1
+              closing.current = filterCol === c ? c : -1
             }}
             onDoubleClick={(e) => e.stopPropagation()}
             onClick={() => {
               const was = closing.current === c
               closing.current = -1
-              if (was || filterAt?.col === c) closeFilter()
+              if (was || filterCol === c) closeFilter()
               else openFilter(c)
             }}
           >
@@ -3491,7 +3500,7 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
   // F2 on a cell whose value is still being asked of the worker: what is typed meanwhile goes after that value once it
   // is there, as it would a moment later, instead of starting an edit that replaces it (a busy worker, quick fingers).
   // Only while the reader stays in that cell: Escape, another cell or another sheet let it go.
-  const [formatting, setFormatting] = useState<{ sheet: string; ranges: Range[]; format: CellFormat; sample: number | string }>()
+  const [formatting, setFormatting] = useState<{ held: CellsHeld; format: CellFormat; sample: number | string }>()
   const opening = useRef<{ typed: string; sheet: string; r: number; c: number } | null>(null)
   const here = useRef({ sheet: sid, r: act.r, c: act.c })
   here.current = { sheet: sid, r: act.r, c: act.c }
@@ -3809,6 +3818,7 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
     if (editable) return
     api.current.end()
     // (and Format cells goes: it does not come back when editing does)
+    letGo(formatting?.held)
     setFormatting(undefined)
   }, [editable])
   useLayoutEffect(() => () => api.current.end(), [])
@@ -4499,13 +4509,17 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
   const fmt = (patch: FmtPatch) => fmtAt(fmtRanges(), patch)
   const openFormatCells = async () => {
     if (!editable || !s.done) return
-    const ranges = [fmtRanges()].flat()
+    const ranges = chosen()
     if (!fewEnough(ranges.length)) return
+    const held = holdCells(ranges, () => {
+      setFormatting(undefined)
+      setToast(str.xlsx.cellsGone)
+    })
     const [formats, cell] = await Promise.all([Promise.all(ranges.map((range) => client.call('xlsx.formatOf', place(), range))), client.call('xlsx.cell', place(), act.r, act.c)])
     // (another sheet meanwhile: the dialog would be of cells that are not seen)
-    if (here.current.sheet !== sid) return
+    if (here.current.sheet !== sid || !held.cells) return letGo(held)
     const value = cell?.value ?? ''
-    setFormatting({ sheet: sid, ranges, format: sharedFormat(formats, ranges), sample: value !== '' && Number.isFinite(Number(value)) && cell?.type !== 'string' ? Number(value) : value || 1234.5678 })
+    setFormatting({ held, format: sharedFormat(formats, ranges), sample: value !== '' && Number.isFinite(Number(value)) && cell?.type !== 'string' ? Number(value) : value || 1234.5678 })
   }
   const clearRange = () => store.lastCommand.command((g) => g.clearRange(), () => void (many ? onEach(areasOf(sel).map((a): SheetOp => ({ op: 'clear', range: meantOf(a) }))) : sheetOp({ op: 'clear', range: fmtRange() })))
   /** `focus`: the grid takes the focus back (the built-in toolbar); a host's control keeps it */
@@ -5390,42 +5404,61 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
   }
   // (whole columns are given the list down to the last row; what it starts from is the rule of their first cell)
   const openRules = async () => {
-    const range = fmtRange()
-    const first = await client.call('xlsx.cell', place(), range.r0, range.c0).catch(() => undefined)
-    setRuleFor({ range, ranges: many ? areasOf(sel).map(meantOf) : [range], had: first?.validation })
+    const { r0, c0 } = fmtRange()
+    const held = holdCells(chosen(), () => {
+      setRuleFor(null)
+      setToast(str.xlsx.cellsGone)
+    })
+    const first = await client.call('xlsx.cell', place(), r0, c0).catch(() => undefined)
+    if (!held.cells) return
+    if (!editableNow.current) return letGo(held)
+    setRuleFor({ held, had: first?.validation })
   }
-  /** the selected cells, of each range, for `setLink` */
-  const linkedCells = () => ({ cells: many ? areasOf(sel).map(meantOf) : [fmtRange()] as Range[] | undefined })
-  /** gives the cells of `held` this link, where they are now; null takes theirs off */
-  const setLink = (held: { cells?: Range[] }, link: LinkHeld | null, text?: string) => {
+  /** the selected cells, each range */
+  const chosen = () => (many ? areasOf(sel).map(meantOf) : [fmtRange()])
+  /** the cells of `held` where they are now, for a command; undefined: there is nothing left to give one to */
+  const stillThere = (held: CellsHeld): Range[] | undefined => {
     // (cells somebody merged into another are gone, too)
     const ranges = held.cells?.filter((g) => !s.merges.some((m) => g.r0 >= m.r0 && g.r1 <= m.r1 && g.c0 >= m.c0 && g.c1 <= m.c1 && (g.r0 > m.r0 || g.c0 > m.c0)))
-    // (rows sorted apart are more ranges than one command takes)
-    if (!ranges?.length || ranges.length > MAX_JOINED) return setToast(str.edit.linkGone)
+    return ranges?.length ? ranges : undefined
+  }
+  /** gives the cells of `held` this link, where they are now; null takes theirs off */
+  const setLink = (held: CellsHeld, link: LinkHeld | null, text?: string) => {
+    const ranges = stillThere(held)
+    if (!ranges) return setToast(str.edit.linkGone)
     const ops = ranges.map((range): SheetOp => ({ op: 'link', range, link, ...(text ? { text } : {}) }))
     void (ops.length > 1 ? onEach(ops) : sheetOp(ops[0]))
   }
   useEffect(() => {
-    linkHeld.current.menu = ctx ? linkedCells() : undefined
+    letGo(linkHeld.current.menu)
+    linkHeld.current.menu = ctx ? holdCells(chosen()) : undefined
   }, [ctx]) // eslint-disable-line react-hooks/exhaustive-deps
   // (only read from now on: a dialog that was open does not come back with the right to edit)
   useEffect(() => {
     if (editable) return
+    endLink()
+  }, [editable]) // eslint-disable-line react-hooks/exhaustive-deps
+  const endLink = () => {
+    letGo(linkHeld.current.dialog)
     linkHeld.current.dialog = undefined
     setLinkAsk(null)
-  }, [editable])
+  }
   /**
    * The link of the selected cells: an address (as typed: `site.test` too), or `#` and a place in the workbook. What it
    * starts from is the link of the active cell, else the address its text is. A link given back as it was changes
-   * nothing. `held`: the cells it is for, where they were taken before (the menu).
+   * nothing. `on`: the cells it is for, where they were taken before (the menu).
    */
-  const askLink = async (held: { cells?: Range[] } = linkedCells()) => {
-    if (!held.cells) return setToast(str.edit.linkGone)
-    linkHeld.current.dialog = held
+  const askLink = async (on: CellsHeld = { sheet: sid, cells: chosen() }) => {
+    if (!on.cells) return setToast(str.edit.linkGone)
+    endLink()
+    const held = (linkHeld.current.dialog = holdCells(on.cells, () => {
+      endLink()
+      setToast(str.edit.linkGone)
+    }))
     // (at once where the cell is known: what is typed next is for the dialog)
     const links = (detailReady ? detail : await client.call('xlsx.cell', place(), act.r, act.c).catch(() => undefined))?.links
     if (linkHeld.current.dialog !== held) return
-    if (!editableNow.current) return void (linkHeld.current.dialog = undefined)
+    if (!editableNow.current) return endLink()
     const had = links?.find((l) => l.from === 'file')
     const from = had ?? links?.find((l) => l.from === 'text')
     const initial = from && (from.href ?? `#${from.location}`)
@@ -5565,7 +5598,7 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
   /** `refocus`: the keyboard goes back to the grid (not when a click outside the card gave it to something else) */
   const closeFilter = (refocus = true) => {
     if (!filterAt) return
-    setFilterAt(null)
+    dropFilter()
     if (refocus) focusGrid()
   }
   /** a press outside the filter card put the keyboard somewhere that is neither the card nor the grid: a box of the bar */
@@ -5575,15 +5608,24 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
   }
   /** opens the list of a filter column: the values are read from the worker (the rows not shown yet included) */
   const openFilter = (col: number) => {
-    setFilterAt({ col })
+    letGo(filterAt?.held)
+    const r = s.filter?.range.r0 ?? 0
+    const held = holdCells([{ r0: r, r1: r, c0: col, c1: col }], () => setFilterAt(null))
+    setFilterAt({ held, opened: ++filtersOpened.current })
     setLinkOff(true)
     client.call('xlsx.filterValues', place(), col, store.signs).then(
-      (data) => setFilterAt((p) => (p && p.col === col && !p.data ? { col, data } : p)),
+      (data) => setFilterAt((p) => (p?.held === held && !p.data ? { ...p, data } : p)),
       (e: Error) => {
+        letGo(held)
         setFilterAt(null)
         setToast(e.message)
       },
     )
+  }
+  const filtersOpened = useRef(0)
+  const dropFilter = () => {
+    letGo(filterAt?.held)
+    setFilterAt(null)
   }
   /** the selected rows deleted: the ones the filter hides among them stay */
   const deleteShown = async (rows: [number, number][]) => {
@@ -5859,7 +5901,7 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
     const items: (MenuItem | false)[] = [
       ...comment,
       { label: onLink ? str.edit.editLinkMenu : str.edit.insertLinkMenu, icon: 'link', hint: shortcut('mod+k', str), run: () => void askLink(linkHeld.current.menu) },
-      onLink && { label: str.edit.removeLink, icon: 'unlink', run: () => setLink(linkHeld.current.menu ?? linkedCells(), null) },
+      onLink && { label: str.edit.removeLink, icon: 'unlink', run: () => setLink(linkHeld.current.menu ?? { sheet: sid, cells: chosen() }, null) },
       { label: str.edit.cut, icon: 'cut', hint: shortcut('mod+x', str), sep: true, run: () => document.execCommand('cut') },
       { label: str.edit.copy, icon: 'copy', hint: shortcut('mod+c', str), run: () => document.execCommand('copy') },
       {
@@ -6415,17 +6457,19 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
     commit()
     setCtx(null)
     setFillMenu(null)
+    letGo(ruleFor?.held)
     setRuleFor(null)
+    letGo(filterAt?.held)
     setFilterAt(null)
     setListAt(null)
   }, [editable])
 
   // the list of a filter column: a card under its header cell
   let filterCard: ReactNode = null
-  const fcol = filterAt && s.filter && filterAt.col >= s.filter.range.c0 && filterAt.col <= s.filter.range.c1 ? filterAt.col : undefined
+  const fcol = filterCol !== undefined && s.filter && filterCol >= s.filter.range.c0 && filterCol <= s.filter.range.c1 ? filterCol : undefined
   // (the filter taken off, or its column deleted, by someone else: the list goes with it)
   useEffect(() => {
-    if (filterAt && fcol === undefined) setFilterAt(null)
+    if (filterAt && fcol === undefined) dropFilter()
   }, [filterAt, fcol])
   if (editable && fcol !== undefined && s.filter) {
     const b = cellBox(s.filter.range.r0, fcol)
@@ -6434,12 +6478,12 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
     const top = Math.max(HH, Math.min(b.y + b.h + 2, size.h - 120 / zoom))
     filterCard = (
       <FilterCard
-        key={fcol}
+        key={filterAt!.opened}
         style={unzoomed({ [start]: left, top, width: w, maxHeight: Math.max(160, (size.h - top - 8) * zoom) })}
         data={filterAt!.data}
         onClose={() => closeFilter(!keyboardElsewhere())}
         onApply={(shown) => {
-          setFilterAt(null)
+          dropFilter()
           focusGrid()
           void sheetOp({ op: 'filterBy', col: fcol, shown })
         }}
@@ -6803,16 +6847,18 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
           }
         />
       )}
-      {editable && ruleFor && (
+      {editable && ruleFor?.held.cells && (
         <ValidationDialog
-          cells={ruleFor.ranges.map(rangeAddress).join(', ')}
+          cells={ruleFor.held.cells.map(rangeAddress).join(', ')}
           had={ruleFor.had}
           onClose={() => {
+            letGo(ruleFor.held)
             setRuleFor(null)
             focusGrid()
           }}
           onApply={(rule) => {
-            const ops = ruleFor.ranges.map((range): SheetOp => ({ op: 'validate', range, rule }))
+            const ops = stillThere(ruleFor.held)?.map((range): SheetOp => ({ op: 'validate', range, rule }))
+            if (!ops) return setToast(str.xlsx.cellsGone)
             void (ops.length > 1 ? onEach(ops) : sheetOp(ops[0]))
           }}
         />
@@ -6821,8 +6867,7 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
         <PromptDialog
           spec={linkAsk}
           onClose={() => {
-            linkHeld.current.dialog = undefined
-            setLinkAsk(null)
+            endLink()
             focusGrid()
           }}
         />
@@ -6842,16 +6887,22 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
       )}
       {said && <Toast text={said} onDone={() => store.say(null)} />}
       {editable && ctx && <ContextMenu x={ctx.x} y={ctx.y} items={ctxItems()} onClose={() => setCtx(null)} />}
-      {editable && formatting && formatting.sheet === sid && (
+      {editable && formatting?.held.cells && formatting.held.sheet === sid && (
         <FormatCellsDialog
           format={formatting.format}
-          rows={formatting.ranges.some((g) => g.r1 > g.r0)}
-          cols={formatting.ranges.some((g) => g.c1 > g.c0)}
+          rows={formatting.held.cells.some((g) => g.r1 > g.r0)}
+          cols={formatting.held.cells.some((g) => g.c1 > g.c0)}
           sample={formatting.sample}
           date1904={!!meta.date1904}
           signs={store.signs}
-          onOk={(patch) => void fmtAt(formatting.ranges.length > 1 ? formatting.ranges : formatting.ranges[0], patch)}
-          onClose={() => setFormatting(undefined)}
+          onOk={(patch) => {
+            const ranges = formatting.held.cells
+            if (ranges) fmtAt(ranges.length > 1 ? ranges : ranges[0], patch)
+          }}
+          onClose={() => {
+            letGo(formatting.held)
+            setFormatting(undefined)
+          }}
         />
       )}
       {editable && fillMenu && fillTag && (

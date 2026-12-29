@@ -26,7 +26,8 @@ import { download, Icon, pickFiles } from '../edit/Toolbar'
 import { collapsed, runsText, type RRun, type Sel } from '../edit/rich'
 import { readsAs, sameBlock, type Place } from './place'
 import { movedBy, placeAt, scrolledFrom, TRIES, type ZoomPlace } from './zoom-place'
-import type { CommentParas, CommentRange, DocxEditor, FormatState } from './DocxEditor'
+import type { DocxEditor, FormatState } from './DocxEditor'
+import type { CommentRange } from './held'
 import { takesTrackedOnly, useOpenDocx, type DocxWatch, type OpenDocx } from './open'
 import { markCss, useCommentsCtl, useCommentsState, type CommentHost, type CommentsCtl, type PlacedThread } from '../comments/Comments'
 import { commentKeys } from '../comments/CommentsPanel'
@@ -1600,17 +1601,18 @@ function Pages({ client, open, onStatus, initialZoom = 'fit' }: DocxViewProps & 
 
   // ---- dialogs / clipboard ----
   const askLink = () => {
-    // the selection now, which goes with what others write from here on: the dialog takes the focus
+    // the selection now, which goes with what is written from here on: the dialog takes the focus
     const held = editor.holdLink()
     if (!held) return
-    const cur = editor.state(held.sel)?.link
+    const sel = editor.asked.selOf(held)
+    const cur = editor.state(sel)?.link
     const set = (url: string | null) =>
       void editor
-        .setLink(url, held.sel, held)
+        .setLink(url, sel, held)
         .catch((e: Error) => setToast(e.message))
-        .finally(() => editor.linkHolds.delete(held))
-    const drop = () => void editor.linkHolds.delete(held)
-    editor.onHeldGone = (gone) => {
+        .finally(() => editor.asked.drop(held))
+    const drop = () => editor.asked.drop(held)
+    editor.asked.onLinkGone = (gone) => {
       if (gone === held) setPrompt((p) => (p === spec ? null : p))
       setToast(str.edit.linkGone)
     }
@@ -1966,14 +1968,12 @@ function Pages({ client, open, onStatus, initialZoom = 'fit' }: DocxViewProps & 
         return r ? { quote: r.quote, range: r } : null
       },
       attach: (id, p) => editor.markComment(id, p.range as CommentRange),
-      keep: (p) => editor.commentParas(p.range as CommentRange),
-      // (a draft in the open box is not looked at: it is posted by the range taken when it was started. One put away has
-      // a place only while its paragraphs read as they did then)
-      locate: (drafts) => {
-        const away = drafts.filter((d) => d.away && d.kept)
-        const same = away.length ? editor.parasUntouched(away.map((d) => d.kept as CommentParas)) : []
-        return drafts.map((d) => (!d.away || same[away.indexOf(d)] ? d : null))
-      },
+      keep: (drafts) => editor.asked.keep(drafts.map((d) => d.range as CommentRange)),
+      locate: (drafts) =>
+        drafts.map((d) => {
+          const range = d.range as CommentRange
+          return range.gone ? null : { quote: range.quote, range }
+        }),
       placed: (threads) => {
         const places = editor.commentPlaces(storiesRef.current())
         if (threads.some((t) => !places.has(t.root.id))) void askNotes.current()
@@ -1989,6 +1989,7 @@ function Pages({ client, open, onStatus, initialZoom = 'fit' }: DocxViewProps & 
       },
       reveal: (id) => revealRef.current(id),
     }
+    editor.asked.onDrafts = () => cm.changed()
     cm.setHost(host)
     return () => cm.setHost(null)
   }, [cm, editor])
@@ -2000,13 +2001,12 @@ function Pages({ client, open, onStatus, initialZoom = 'fit' }: DocxViewProps & 
     const draft = cmState.open && cm?.canComment && !cmState.draft?.unplaced ? cmState.draft : null
     const range = draft?.range as CommentRange | undefined
     const root = pagesRef.current
-    const a = range && editor.posOf(range.a)
-    const f = range && editor.posOf(range.f)
-    const da = root && a && domFromPos(root, a)
-    const df = root && f && domFromPos(root, f)
+    const at = range && editor.asked.at(range)
+    const da = root && at && domFromPos(root, at.a)
+    const df = root && at && domFromPos(root, at.f)
     if (!da || !df) return showRanges('de-cm-draft', [])
     // within one paragraph, a range on each page it is on
-    if (a!.pa === f!.pa) return showRanges('de-cm-draft', paraRanges(root!, a!.pa, Math.min(a!.o, f!.o), Math.max(a!.o, f!.o)))
+    if (at!.a.pa === at!.f.pa) return showRanges('de-cm-draft', paraRanges(root!, at!.a.pa, at!.a.o, at!.f.o))
     const r = document.createRange()
     r.setStart(da[0], da[1])
     r.setEnd(df[0], df[1])

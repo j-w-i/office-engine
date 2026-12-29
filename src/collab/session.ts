@@ -1103,6 +1103,7 @@ export class CollabSession<Op = unknown> {
             console.error('[office-engine collab] unsent changes cannot be applied', e)
             why = 'failed'
             await this.revertAll(live)
+            this.adapter.settled?.()
           }
           if (!why) {
             this.buffer.unshift(...live)
